@@ -83,6 +83,10 @@ def unpack_int4_to_int8(packed, k):
 
 def quantize_rows_symmetric(x, qmax):
     """Per-row symmetric quantization to ``[-qmax, qmax]`` codes in INT8 plus float32 row scales."""
+    fused = _fused_quantize_per_row(x)
+    if fused is not None:
+        # torchvulkan computes the same float32 expression in one pass per row
+        return fused(x, float(qmax))
     amax = x.abs().amax(dim=-1, keepdim=True).float().clamp_(min=1e-10)
     q = (x.float() * (qmax / amax)).round_().clamp_(-qmax, qmax).to(torch.int8)
     return q, amax.div_(qmax)
@@ -154,3 +158,13 @@ def int8_linear(x, weight, weight_scale, bias, convrot=False, convrot_groupsize=
     if weight_scale.numel() not in (1, weight.shape[0]):
         raise ValueError(f"INT8 weight scale must be scalar or per-channel, got {tuple(weight_scale.shape)}")
     return _int8_linear(x, weight.to(torch.int8), weight_scale, bias, convrot_groupsize if convrot else 0, 127.0)
+
+
+def _fused_quantize_per_row(x):
+    """torchvulkan's one-pass ``quantize_per_row`` for a 2D tensor on its device, if this torchvulkan has it."""
+    if x.device.type != "vulkan" or x.dim() != 2 or x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return None
+    try:
+        return torch.ops.torchvulkan.quantize_per_row
+    except (AttributeError, RuntimeError):
+        return None
