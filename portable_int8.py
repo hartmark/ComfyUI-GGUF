@@ -99,12 +99,29 @@ def _int8_linear(x, w, weight_scale, bias, convrot_groupsize, qmax):
         h = regular_hadamard(convrot_groupsize, x2d.device, x2d.dtype)
         x2d = torch.matmul(x2d.reshape(m, k // convrot_groupsize, convrot_groupsize), h).reshape(m, k)
     q, x_scale = quantize_rows_symmetric(x2d, qmax)
-    acc = torch._int_mm(q, w.t())
-    w_scale = weight_scale.to(device=acc.device, dtype=torch.float32).reshape(1, -1)
-    out = acc.float().mul_(x_scale).mul_(w_scale).to(out_dtype)
-    if bias is not None:
-        out = out + bias.to(device=out.device, dtype=out_dtype)
+    w_scale = weight_scale.to(device=q.device, dtype=torch.float32).reshape(1, -1)
+    if w_scale.numel() == 1:
+        w_scale = w_scale.expand(1, n)
+    fused = _fused_int_mm_scaled(q.device)
+    if fused is not None and out_dtype in (torch.float32, torch.float16, torch.bfloat16):
+        # torchvulkan scales and adds the bias in the GEMM's epilogue; the INT32 result never reaches memory
+        out = fused(q, w.t(), x_scale, w_scale, bias, out_dtype)
+    else:
+        acc = torch._int_mm(q, w.t())
+        out = acc.float().mul_(x_scale).mul_(w_scale).to(out_dtype)
+        if bias is not None:
+            out = out + bias.to(device=out.device, dtype=out_dtype)
     return out.reshape(*lead_shape, n)
+
+
+def _fused_int_mm_scaled(device):
+    """torchvulkan's fused ``int_mm_scaled`` for its own device, if this torchvulkan has it."""
+    if device.type != "vulkan":
+        return None
+    try:
+        return torch.ops.torchvulkan.int_mm_scaled
+    except (AttributeError, RuntimeError):
+        return None
 
 
 def convrot_int4_linear(x, packed, weight_scale, bias, convrot_groupsize, linear_dtype):
