@@ -85,6 +85,23 @@ class PortableInt8Tests(unittest.TestCase):
         rel = ((got - want).norm() / want.norm()).item()
         self.assertLess(rel, 2e-2)
 
+    def test_int8_linear_matches_quantized_reference(self):
+        torch.manual_seed(2)
+        for convrot in (False, True):
+            for scale in (torch.tensor([0.004]), torch.rand(80) * 0.01 + 1e-3):
+                x = torch.randn(3, 7, 512)
+                w = torch.randint(-127, 128, (80, 512), dtype=torch.int8)
+                bias = torch.randn(80)
+                got = portable_int8.int8_linear(x, w, scale, bias, convrot, 256)
+                x2d = x.reshape(-1, 512).double()
+                if convrot:
+                    h = portable_int8.regular_hadamard(256, "cpu", torch.float64)
+                    x2d = (x2d.reshape(-1, 2, 256) @ h).reshape(-1, 512)
+                amax = x2d.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+                q = (x2d * (127.0 / amax)).round().clamp(-127, 127)
+                want = (q @ w.double().t()) * (amax / 127.0) * scale.double().reshape(1, -1) + bias.double()
+                torch.testing.assert_close(got.double(), want.reshape(3, 7, 80), rtol=1e-4, atol=1e-4)
+
     def test_rejects_mismatched_shapes(self):
         packed = torch.zeros((8, 128), dtype=torch.int8)
         with self.assertRaises(ValueError):

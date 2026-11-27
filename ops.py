@@ -1727,6 +1727,19 @@ def get_gguf_q4_w4a4_ops(
             def _forward_mixed_q8(self, input, bias, has_weight_functions):
                 """Q8_CR layer inside a Q4_CR model (see _load_from_state_dict)."""
                 weight = self.weight.to(device=input.device)
+                if (not has_weight_functions and not getattr(weight._params, "transposed", False)
+                        and portable_int8.int_mm_supported(input.device)):
+                    # comfy_kitchen's eager INT8 Linear copies W.T for every call; run the
+                    # same per-row INT8 GEMM directly on the stored weight.
+                    params = weight._params
+                    return portable_int8.int8_linear(
+                        input,
+                        weight._qdata,
+                        params.scale,
+                        bias,
+                        bool(getattr(params, "convrot", False)),
+                        int(getattr(params, "convrot_groupsize", 256)),
+                    )
                 if not has_weight_functions:
                     try:
                         return torch.nn.functional.linear(input, weight, bias)

@@ -89,7 +89,8 @@ activation per row (INT8 for `Q4_CR_L`, INT4 codes for `Q4_CR`), unpacks the
 INT4 weight codes to INT8 per call and runs `torch._int_mm`, instead of
 dequantizing the whole weight to the compute dtype on every forward. The
 weight stays packed in memory. Devices without `torch._int_mm` and the CPU keep
-the dequantized path.
+the dequantized path. Mixed `Q8_CR` layers inside a `Q4_CR` file use the same
+per-row INT8 GEMM on their stored INT8 weight on such devices.
 
 ## K-quant acceleration
 

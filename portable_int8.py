@@ -18,6 +18,9 @@ un-rotate it and run a float matmul. Where the device implements
 
 The weight stays packed in memory; it is unpacked per call (one elementwise
 pass over K/2 bytes per output channel).
+
+Mixed Q8_CR layers of a Q4_CR file use the same per-row INT8 GEMM on their stored
+INT8 weight (``int8_linear``).
 """
 import math
 
@@ -85,6 +88,25 @@ def quantize_rows_symmetric(x, qmax):
     return q, amax.div_(qmax)
 
 
+def _int8_linear(x, w, weight_scale, bias, convrot_groupsize, qmax):
+    """Shared body: optional rotation, per-row quantization, INT8 GEMM, scaling."""
+    n, k = w.shape
+    out_dtype = x.dtype
+    lead_shape = x.shape[:-1]
+    x2d = x.reshape(-1, k)
+    m = x2d.shape[0]
+    if convrot_groupsize:
+        h = regular_hadamard(convrot_groupsize, x2d.device, x2d.dtype)
+        x2d = torch.matmul(x2d.reshape(m, k // convrot_groupsize, convrot_groupsize), h).reshape(m, k)
+    q, x_scale = quantize_rows_symmetric(x2d, qmax)
+    acc = torch._int_mm(q, w.t())
+    w_scale = weight_scale.to(device=acc.device, dtype=torch.float32).reshape(1, -1)
+    out = acc.float().mul_(x_scale).mul_(w_scale).to(out_dtype)
+    if bias is not None:
+        out = out + bias.to(device=out.device, dtype=out_dtype)
+    return out.reshape(*lead_shape, n)
+
+
 def convrot_int4_linear(x, packed, weight_scale, bias, convrot_groupsize, linear_dtype):
     """``x @ W.T + bias`` for a packed ConvRot INT4 weight via ``torch._int_mm``.
 
@@ -93,24 +115,25 @@ def convrot_int4_linear(x, packed, weight_scale, bias, convrot_groupsize, linear
     """
     if linear_dtype not in {"int4", "int8"}:
         raise ValueError(f"ConvRot linear_dtype must be 'int4' or 'int8', got {linear_dtype!r}")
-    n, k_half = packed.shape
-    k = k_half * 2
+    k = packed.shape[1] * 2
     if x.shape[-1] != k:
         raise ValueError(f"Input K={x.shape[-1]} does not match packed weight K={k}")
     if k % convrot_groupsize != 0:
         raise ValueError(f"Input K={k} not divisible by convrot_groupsize {convrot_groupsize}")
-
-    out_dtype = x.dtype
-    lead_shape = x.shape[:-1]
-    x2d = x.reshape(-1, k)
-    m = x2d.shape[0]
-    h = regular_hadamard(convrot_groupsize, x2d.device, x2d.dtype)
-    x_rot = torch.matmul(x2d.reshape(m, k // convrot_groupsize, convrot_groupsize), h).reshape(m, k)
-    q, x_scale = quantize_rows_symmetric(x_rot, 127.0 if linear_dtype == "int8" else 7.0)
     w = unpack_int4_to_int8(packed, k)
-    acc = torch._int_mm(q, w.t())
-    out = acc.float().mul_(x_scale).mul_(weight_scale.to(device=acc.device, dtype=torch.float32).reshape(1, n))
-    out = out.to(out_dtype)
-    if bias is not None:
-        out = out + bias.to(device=out.device, dtype=out_dtype)
-    return out.reshape(*lead_shape, n)
+    return _int8_linear(x, w, weight_scale, bias, convrot_groupsize, 127.0 if linear_dtype == "int8" else 7.0)
+
+
+def int8_linear(x, weight, weight_scale, bias, convrot=False, convrot_groupsize=256):
+    """``x @ W.T + bias`` for an INT8 weight ``[N, K]`` (Q8_CR) with a scalar or per-channel scale.
+
+    With ``convrot`` the weight is stored pre-rotated and the activation is rotated here.
+    """
+    k = weight.shape[1]
+    if x.shape[-1] != k:
+        raise ValueError(f"Input K={x.shape[-1]} does not match weight K={k}")
+    if convrot and k % convrot_groupsize != 0:
+        raise ValueError(f"Input K={k} not divisible by convrot_groupsize {convrot_groupsize}")
+    if weight_scale.numel() not in (1, weight.shape[0]):
+        raise ValueError(f"INT8 weight scale must be scalar or per-channel, got {tuple(weight_scale.shape)}")
+    return _int8_linear(x, weight.to(torch.int8), weight_scale, bias, convrot_groupsize if convrot else 0, 127.0)
