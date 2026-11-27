@@ -80,6 +80,17 @@ Each option is documented here: [Quantizing models](https://molbal.github.io/ggu
 | Q4_CR | Per-row packed INT4, INT4 activations | Existing W4A4 format; `Q4_CR` remains its alias. |
 | Q4_CR_L | Per-row packed INT4, INT8 activations | Opt-in W4A8 execution using the same packed weight storage. |
 
+### Q4_CR on devices without a comfy_kitchen kernel
+
+`Q4_CR` / `Q4_CR_L` run as integer GEMMs through comfy_kitchen on CUDA and
+ROCm. On other accelerators that implement `torch._int_mm` (for example the
+`vulkan` device of torchvulkan), the layer rotates and quantizes the
+activation per row (INT8 for `Q4_CR_L`, INT4 codes for `Q4_CR`), unpacks the
+INT4 weight codes to INT8 per call and runs `torch._int_mm`, instead of
+dequantizing the whole weight to the compute dtype on every forward. The
+weight stays packed in memory. Devices without `torch._int_mm` and the CPU keep
+the dequantized path.
+
 ## K-quant acceleration
 
 K-quant creation uses the GGML-compatible encoder bundled with

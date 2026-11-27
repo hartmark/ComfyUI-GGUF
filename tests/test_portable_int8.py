@@ -1,0 +1,101 @@
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+import torch
+
+
+def load_portable_int8():
+    path = Path(__file__).parents[1] / "portable_int8.py"
+    spec = importlib.util.spec_from_file_location("comfyui_gguf_portable_int8", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+portable_int8 = load_portable_int8()
+
+
+def reference_unpack(packed, k):
+    x = packed.to(torch.int32)
+    lo = x & 0xF
+    hi = (x >> 4) & 0xF
+    w = torch.stack((lo, hi), dim=-1).reshape(packed.shape[0], k)
+    return torch.where(w >= 8, w - 16, w)
+
+
+def reference_linear(x, packed, scale, bias, group, qmax):
+    """Float64 reference of the same quantized computation."""
+    n, k_half = packed.shape
+    k = k_half * 2
+    h = portable_int8.regular_hadamard(group, "cpu", torch.float64)
+    x2d = x.reshape(-1, k).double()
+    x_rot = (x2d.reshape(-1, k // group, group) @ h).reshape(-1, k)
+    amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    q = (x_rot * (qmax / amax)).round().clamp(-qmax, qmax)
+    w = reference_unpack(packed, k).double()
+    out = (q @ w.t()) * (amax / qmax) * scale.double().reshape(1, -1)
+    if bias is not None:
+        out = out + bias.double()
+    return out.reshape(*x.shape[:-1], n)
+
+
+def dense_reference(x, packed, scale, bias, group):
+    """The previous dense path: dequantize, un-rotate, float matmul."""
+    n, k_half = packed.shape
+    k = k_half * 2
+    h = portable_int8.regular_hadamard(group, "cpu", torch.float64)
+    w_rot = reference_unpack(packed, k).double() * scale.double().reshape(-1, 1)
+    w = (w_rot.reshape(n, k // group, group) @ h).reshape(n, k)
+    out = x.double() @ w.t()
+    if bias is not None:
+        out = out + bias.double()
+    return out
+
+
+class PortableInt8Tests(unittest.TestCase):
+    def test_unpack_matches_nibble_reference_for_every_byte(self):
+        packed = torch.arange(-128, 128, dtype=torch.int8).reshape(2, 128)
+        got = portable_int8.unpack_int4_to_int8(packed, 256)
+        self.assertEqual(got.dtype, torch.int8)
+        self.assertTrue(torch.equal(got.to(torch.int32), reference_unpack(packed, 256)))
+
+    def test_matches_quantized_reference(self):
+        torch.manual_seed(0)
+        for linear_dtype, qmax in (("int8", 127.0), ("int4", 7.0)):
+            for bias in (None, torch.randn(96)):
+                x = torch.randn(2, 5, 512)
+                packed = torch.randint(-128, 128, (96, 256), dtype=torch.int8)
+                scale = torch.rand(96) * 0.01 + 1e-3
+                got = portable_int8.convrot_int4_linear(x, packed, scale, bias, 256, linear_dtype)
+                want = reference_linear(x, packed, scale, bias, 256, qmax)
+                self.assertEqual(got.shape, (2, 5, 96))
+                self.assertEqual(got.dtype, x.dtype)
+                torch.testing.assert_close(got.double(), want, rtol=1e-4, atol=1e-4)
+
+    def test_w4a8_is_close_to_dense_dequantized_linear(self):
+        torch.manual_seed(1)
+        x = torch.randn(64, 1024)
+        packed = torch.randint(-128, 128, (128, 512), dtype=torch.int8)
+        scale = torch.rand(128) * 0.01 + 1e-3
+        got = portable_int8.convrot_int4_linear(x, packed, scale, None, 256, "int8").double()
+        want = dense_reference(x, packed, scale, None, 256)
+        rel = ((got - want).norm() / want.norm()).item()
+        self.assertLess(rel, 2e-2)
+
+    def test_rejects_mismatched_shapes(self):
+        packed = torch.zeros((8, 128), dtype=torch.int8)
+        with self.assertRaises(ValueError):
+            portable_int8.convrot_int4_linear(torch.zeros(1, 512), packed, torch.ones(8), None, 256, "int8")
+        with self.assertRaises(ValueError):
+            portable_int8.convrot_int4_linear(torch.zeros(1, 256), packed, torch.ones(8), None, 256, "fp8")
+
+    def test_cpu_and_cuda_never_take_the_portable_path(self):
+        self.assertFalse(portable_int8.int_mm_supported("cpu"))
+        self.assertFalse(portable_int8.int_mm_supported(torch.device("cuda", 0)))
+
+
+if __name__ == "__main__":
+    unittest.main()

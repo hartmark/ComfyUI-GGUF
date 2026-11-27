@@ -15,6 +15,7 @@ import comfy.model_management
 import comfy.quant_ops
 from .dequant import dequantize_tensor, ggml_packed_nbytes, is_quantized
 from .kquant_backend import SUPPORTED_K_QUANTS, try_kquant_linear
+from . import portable_int8
 
 
 # ComfyUI and comfy_kitchen can be upgraded independently. Newer ComfyUI
@@ -1566,11 +1567,20 @@ def get_gguf_q4_w4a4_ops(
                         has_weight_functions,
                     )
                 if self._default_linear_dtype == "int8" and input.device.type != "cuda":
+                    native_entries = self._native_lora_patch_entries() if has_weight_functions else None
+                    if (not has_weight_functions or native_entries) and portable_int8.int_mm_supported(input.device):
+                        # Devices with torch._int_mm but no comfy_kitchen kernel (e.g. Vulkan)
+                        # run the W4A8 layer as an INT8 GEMM instead of dequantizing it.
+                        out = self._portable_int_mm_linear(input, bias, "int8")
+                        if not native_entries:
+                            return out
+                        bypass_out = self._native_lora_bypass(input, out)
+                        if bypass_out is not None:
+                            return bypass_out
                     warn_w4a8_dense_fallback()
                     # The eager ConvRot W4A4 implementation accepts the int8
                     # selector but quantizes activations to INT4. Use dense
                     # dequantization rather than silently executing as W4A4.
-                    native_entries = self._native_lora_patch_entries() if has_weight_functions else None
                     if native_entries:
                         weight = self._dequantized_weight(input.device, input.dtype)
                         out = torch.nn.functional.linear(input, weight, bias)
@@ -1679,6 +1689,11 @@ def get_gguf_q4_w4a4_ops(
                             )
                             return self._cpu_forward_fallback(input, bias, use_fused_weight=True)
 
+                if portable_int8.int_mm_supported(input.device):
+                    # W4A4 on a device with torch._int_mm but no comfy_kitchen kernel:
+                    # same INT4 activation codes as the eager kernel, INT8 GEMM instead
+                    # of a float matmul over the dequantized weight.
+                    return self._portable_int_mm_linear(input, bias, "int4")
                 try:
                     weight_qt = self._get_cached_quantized_weight(
                         input.device,
@@ -1749,6 +1764,16 @@ def get_gguf_q4_w4a4_ops(
                     else "int4_convrot_w4a4"
                 )
                 return _perf_forward(perf_mode, self, input_tensor, run_forward)
+
+            def _portable_int_mm_linear(self, input, bias, linear_dtype):
+                return portable_int8.convrot_int4_linear(
+                    input,
+                    self.weight.to(device=input.device).to(torch.int8),
+                    self.weight_scale.to(device=input.device),
+                    bias,
+                    self._convrot_groupsize,
+                    linear_dtype,
+                )
 
             def _dequantized_weight(self, device, dtype):
                 packed = self.weight.to(device=device).to(torch.int8)

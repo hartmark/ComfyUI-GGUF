@@ -1,0 +1,116 @@
+# (c) City96 || Apache-2.0 (apache.org/licenses/LICENSE-2.0)
+"""Integer GEMM path for packed ConvRot INT4 weights on devices without a comfy_kitchen kernel.
+
+comfy_kitchen runs Q4_CR / Q4_CR_L layers as integer GEMMs on CUDA and HIP only.
+On other accelerators (for example torchvulkan's ``vulkan`` device) the layer
+used to dequantize the full weight to the compute dtype on every forward,
+un-rotate it and run a float matmul. Where the device implements
+``torch._int_mm``, this module runs the same layer as an INT8 GEMM instead:
+
+1. rotate the activation with the block-diagonal Hadamard (the weight is stored
+   pre-rotated, so ``rot(x) @ rot(W).T == x @ W.T``),
+2. quantize each activation row symmetrically to INT8 (Q4_CR_L / W4A8) or to
+   INT4 codes held in INT8 (Q4_CR_W4A4, matching comfy_kitchen's eager
+   W4A4 semantics),
+3. sign-extend the packed INT4 weight codes to INT8 with two shifts,
+4. ``torch._int_mm`` with exact INT32 accumulation,
+5. scale by the per-row activation scale and per-output-channel weight scale.
+
+The weight stays packed in memory; it is unpacked per call (one elementwise
+pass over K/2 bytes per output channel).
+"""
+import math
+
+import torch
+
+_INT_MM_SUPPORT = {}
+_HADAMARD_CACHE = {}
+
+# Device types that never take this path: CUDA/ROCm use comfy_kitchen's
+# kernels, CPU keeps the existing dense fallback.
+_EXCLUDED_DEVICE_TYPES = frozenset({"cpu", "cuda", "meta"})
+
+
+def int_mm_supported(device):
+    """Whether ``torch._int_mm`` runs on ``device``'s type. Probed once per device type."""
+    device = torch.device(device)
+    if device.type in _EXCLUDED_DEVICE_TYPES:
+        return False
+    supported = _INT_MM_SUPPORT.get(device.type)
+    if supported is None:
+        try:
+            a = torch.ones((32, 32), dtype=torch.int8, device=device)
+            out = torch._int_mm(a, a)
+            supported = out.device.type == device.type and int(out[0, 0].item()) == 32
+        except Exception:
+            supported = False
+        _INT_MM_SUPPORT[device.type] = supported
+    return supported
+
+
+def regular_hadamard(size, device, dtype):
+    """Normalized regular (Sylvester) Hadamard of a power-of-4 size, cached per device and dtype."""
+    key = (size, str(device), dtype)
+    h = _HADAMARD_CACHE.get(key)
+    if h is None:
+        if size < 4 or (size & (size - 1)) != 0 or not math.log(size, 4).is_integer():
+            raise ValueError(f"Regular Hadamard size must be a power of 4, got {size}")
+        h4 = torch.tensor(
+            [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]],
+            dtype=torch.float32,
+        )
+        h = h4
+        while h.shape[0] < size:
+            h = torch.kron(h, h4)
+        h = (h / (size ** 0.5)).to(device=device, dtype=dtype)
+        _HADAMARD_CACHE[key] = h
+    return h
+
+
+def unpack_int4_to_int8(packed, k):
+    """Sign-extend packed two's-complement INT4 codes ``[N, K/2]`` to INT8 ``[N, K]``.
+
+    Byte ``j`` holds element ``2j`` in its low nibble and ``2j + 1`` in its high nibble.
+    """
+    packed = packed.to(torch.int8)
+    lo = torch.bitwise_left_shift(packed, 4) >> 4
+    hi = packed >> 4
+    return torch.stack((lo, hi), dim=-1).reshape(packed.shape[0], k)
+
+
+def quantize_rows_symmetric(x, qmax):
+    """Per-row symmetric quantization to ``[-qmax, qmax]`` codes in INT8 plus float32 row scales."""
+    amax = x.abs().amax(dim=-1, keepdim=True).float().clamp_(min=1e-10)
+    q = (x.float() * (qmax / amax)).round_().clamp_(-qmax, qmax).to(torch.int8)
+    return q, amax.div_(qmax)
+
+
+def convrot_int4_linear(x, packed, weight_scale, bias, convrot_groupsize, linear_dtype):
+    """``x @ W.T + bias`` for a packed ConvRot INT4 weight via ``torch._int_mm``.
+
+    ``linear_dtype`` "int8" quantizes activations to INT8 (Q4_CR_L / W4A8); "int4"
+    quantizes them to INT4 codes (Q4_CR_W4A4).
+    """
+    if linear_dtype not in {"int4", "int8"}:
+        raise ValueError(f"ConvRot linear_dtype must be 'int4' or 'int8', got {linear_dtype!r}")
+    n, k_half = packed.shape
+    k = k_half * 2
+    if x.shape[-1] != k:
+        raise ValueError(f"Input K={x.shape[-1]} does not match packed weight K={k}")
+    if k % convrot_groupsize != 0:
+        raise ValueError(f"Input K={k} not divisible by convrot_groupsize {convrot_groupsize}")
+
+    out_dtype = x.dtype
+    lead_shape = x.shape[:-1]
+    x2d = x.reshape(-1, k)
+    m = x2d.shape[0]
+    h = regular_hadamard(convrot_groupsize, x2d.device, x2d.dtype)
+    x_rot = torch.matmul(x2d.reshape(m, k // convrot_groupsize, convrot_groupsize), h).reshape(m, k)
+    q, x_scale = quantize_rows_symmetric(x_rot, 127.0 if linear_dtype == "int8" else 7.0)
+    w = unpack_int4_to_int8(packed, k)
+    acc = torch._int_mm(q, w.t())
+    out = acc.float().mul_(x_scale).mul_(weight_scale.to(device=acc.device, dtype=torch.float32).reshape(1, n))
+    out = out.to(out_dtype)
+    if bias is not None:
+        out = out + bias.to(device=out.device, dtype=out_dtype)
+    return out.reshape(*lead_shape, n)
