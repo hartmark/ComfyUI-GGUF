@@ -75,6 +75,10 @@ def unpack_int4_to_int8(packed, k):
 
     Byte ``j`` holds element ``2j`` in its low nibble and ``2j + 1`` in its high nibble.
     """
+    fused = _torchvulkan_op(packed.device, "unpack_int4")
+    if fused is not None and packed.dim() == 2:
+        # torchvulkan unpacks in one pass instead of two shifts, a stack and a reshape
+        return fused(packed)
     packed = packed.to(torch.int8)
     lo = torch.bitwise_left_shift(packed, 4) >> 4
     hi = packed >> 4
@@ -99,10 +103,15 @@ def _int8_linear(x, w, weight_scale, bias, convrot_groupsize, qmax):
     lead_shape = x.shape[:-1]
     x2d = x.reshape(-1, k)
     m = x2d.shape[0]
-    if convrot_groupsize:
-        h = regular_hadamard(convrot_groupsize, x2d.device, x2d.dtype)
-        x2d = torch.matmul(x2d.reshape(m, k // convrot_groupsize, convrot_groupsize), h).reshape(m, k)
-    q, x_scale = quantize_rows_symmetric(x2d, qmax)
+    rotate_quantize = _torchvulkan_op(x2d.device, "rotate_quantize_per_row") if convrot_groupsize else None
+    if rotate_quantize is not None and x2d.dtype in (torch.float32, torch.float16, torch.bfloat16):
+        # torchvulkan rotates and quantizes each row in one pass, the rotated row never leaving shared memory
+        q, x_scale = rotate_quantize(x2d, convrot_groupsize, float(qmax))
+    else:
+        if convrot_groupsize:
+            h = regular_hadamard(convrot_groupsize, x2d.device, x2d.dtype)
+            x2d = torch.matmul(x2d.reshape(m, k // convrot_groupsize, convrot_groupsize), h).reshape(m, k)
+        q, x_scale = quantize_rows_symmetric(x2d, qmax)
     w_scale = weight_scale.to(device=q.device, dtype=torch.float32).reshape(1, -1)
     if w_scale.numel() == 1:
         w_scale = w_scale.expand(1, n)
@@ -116,6 +125,16 @@ def _int8_linear(x, w, weight_scale, bias, convrot_groupsize, qmax):
         if bias is not None:
             out = out + bias.to(device=out.device, dtype=out_dtype)
     return out.reshape(*lead_shape, n)
+
+
+def _torchvulkan_op(device, name):
+    """A torchvulkan op for a tensor on its device, if this torchvulkan has it."""
+    if device.type != "vulkan":
+        return None
+    try:
+        return getattr(torch.ops.torchvulkan, name)
+    except (AttributeError, RuntimeError):
+        return None
 
 
 def _fused_int_mm_scaled(device):

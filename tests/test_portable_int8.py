@@ -116,3 +116,48 @@ class PortableInt8Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _vulkan():
+    try:
+        import torchvulkan  # noqa: F401
+        torch.empty(1, device="vulkan")
+        return hasattr(torch.ops.torchvulkan, "rotate_quantize_per_row")
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_vulkan(), "needs torchvulkan with its fused DiT ops")
+class TorchVulkanFusedPathTests(unittest.TestCase):
+    """On a Vulkan device the int4 unpack and the rotation + quantization run as torchvulkan's fused ops."""
+
+    def test_unpack_matches_reference(self):
+        g = torch.Generator().manual_seed(0)
+        packed = torch.randint(-128, 128, (64, 96), generator=g, dtype=torch.int8)
+        got = portable_int8.unpack_int4_to_int8(packed.to("vulkan"), 192)
+        self.assertTrue(torch.equal(got.cpu().to(torch.int32), reference_unpack(packed, 192)))
+
+    def test_w4a8_linear_matches_float64_reference(self):
+        g = torch.Generator().manual_seed(1)
+        n, k, group = 96, 512, 256
+        x = torch.randn(3, 7, k, generator=g).to(torch.bfloat16)
+        packed = torch.randint(-128, 128, (n, k // 2), generator=g, dtype=torch.int8)
+        scale = torch.rand(n, generator=g) * 0.01 + 0.001
+        bias = torch.randn(n, generator=g).to(torch.bfloat16)
+        calls = []
+        orig = portable_int8._torchvulkan_op
+
+        def recording(device, name):
+            calls.append(name)
+            return orig(device, name)
+
+        portable_int8._torchvulkan_op = recording
+        try:
+            got = portable_int8.convrot_int4_linear(x.to("vulkan"), packed.to("vulkan"), scale.to("vulkan"), bias.to("vulkan"), group, "int8")
+        finally:
+            portable_int8._torchvulkan_op = orig
+        self.assertIn("rotate_quantize_per_row", calls)
+        self.assertIn("unpack_int4", calls)
+        want = reference_linear(x.float(), packed, scale, bias.float(), group, 127.0)
+        # one activation code may round the other way at a .5 boundary; bfloat16 output
+        torch.testing.assert_close(got.cpu().double(), want.reshape(got.shape), rtol=2e-2, atol=2e-2 * want.abs().max().item())
